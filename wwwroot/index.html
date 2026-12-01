@@ -75,249 +75,329 @@
       "server-push", "file-up", "file-down") + 5MB 초과 HTTP 스트리밍 하이브리드
       동작
     </div>
-<script>
-    const chatBox = document.getElementById("chatBox");
-    const roomInput = document.getElementById("roomInput");
-    const msgInput = document.getElementById("msgInput");
-    const btnConnect = document.getElementById("btnConnect");
-    const btnSend = document.getElementById("btnSend");
-    const fileInput = document.getElementById("fileInput");
-    const btnSendFile = document.getElementById("btnSendFile");
+    <script>
+      const chatBox = document.getElementById("chatBox");
+      const roomInput = document.getElementById("roomInput");
+      const msgInput = document.getElementById("msgInput");
+      const btnConnect = document.getElementById("btnConnect");
+      const btnSend = document.getElementById("btnSend");
+      const fileInput = document.getElementById("fileInput");
+      const btnSendFile = document.getElementById("btnSendFile");
 
-    const LARGE_FILE_THRESHOLD = 5 * 1024 * 1024;
-    const encoder = new TextEncoder();
-    const decoder = new TextDecoder();
-    const currentUserId = "user-" + Math.floor(Math.random() * 10000);
+      const LARGE_FILE_THRESHOLD = 5 * 1024 * 1024;
+      const encoder = new TextEncoder();
+      const decoder = new TextDecoder();
+      const currentUserId = "user-" + Math.floor(Math.random() * 10000);
 
-    let ws = null;
-    let pingTimer = null;
-    let isConnecting = false;
+      let ws = null;
+      let pingTimer = null;
+      let isConnecting = false;
 
-    const formatSize = (bytes) => {
-      if (bytes >= 1024 * 1024) return (bytes / (1024 * 1024)).toFixed(2) + " MB";
-      return (bytes / 1024).toFixed(1) + " KB";
-    };
+      const formatSize = (bytes) => {
+        if (bytes >= 1024 * 1024)
+          return (bytes / (1024 * 1024)).toFixed(2) + " MB";
+        return (bytes / 1024).toFixed(1) + " KB";
+      };
 
-    const appendLine = (text, cssClass = "") => {
-      const div = document.createElement("div");
-      div.className = cssClass;
-      div.textContent = text;
-      chatBox.appendChild(div);
-      chatBox.scrollTop = chatBox.scrollHeight;
-    };
+      const appendLine = (text, cssClass = "") => {
+        const div = document.createElement("div");
+        div.className = cssClass;
+        div.textContent = text;
+        chatBox.appendChild(div);
+        chatBox.scrollTop = chatBox.scrollHeight;
+      };
 
-    const appendFileLinkLine = (prefix, from, fileName, fileSize, url, ts, cssClass = "file-link") => {
-      const div = document.createElement("div");
-      div.className = cssClass;
-      const timeStr = ts ? ` (${new Date(ts).toLocaleTimeString()})` : "";
-      div.innerHTML = `${prefix} ${from}: <a href="${url}" download="${fileName}">${fileName}</a> (${formatSize(fileSize)})${timeStr}`;
-      chatBox.appendChild(div);
-      chatBox.scrollTop = chatBox.scrollHeight;
-    };
+      const appendFileLinkLine = (
+        prefix,
+        from,
+        fileName,
+        fileSize,
+        url,
+        ts,
+        cssClass = "file-link",
+      ) => {
+        const div = document.createElement("div");
+        div.className = cssClass;
+        const timeStr = ts ? ` (${new Date(ts).toLocaleTimeString()})` : "";
+        div.innerHTML = `${prefix} ${from}: <a href="${url}" download="${fileName}">${fileName}</a> (${formatSize(fileSize)})${timeStr}`;
+        chatBox.appendChild(div);
+        chatBox.scrollTop = chatBox.scrollHeight;
+      };
 
-    const renderHistoryMessage = (m) => {
-      if (typeof m.data === "string" && m.data.startsWith("__FILE_LINK__|")) {
-        const parts = m.data.split("|");
-        if (parts.length >= 4) {
-          appendFileLinkLine("[이전 파일]", m.from, parts[1], Number(parts[2]) || 0, parts[3], m.ts, "history");
-          return;
+      const renderHistoryMessage = (m) => {
+        if (typeof m.data === "string" && m.data.startsWith("__FILE_LINK__|")) {
+          const parts = m.data.split("|");
+          if (parts.length >= 4) {
+            appendFileLinkLine(
+              "[이전 파일]",
+              m.from,
+              parts[1],
+              Number(parts[2]) || 0,
+              parts[3],
+              m.ts,
+              "history",
+            );
+            return;
+          }
+        }
+        appendLine(
+          `[이전] ${m.from}: ${m.data} (${new Date(m.ts).toLocaleTimeString()})`,
+          "history",
+        );
+      };
+
+      // 채널 0x01 (JSON) 송신 헬퍼
+      function sendJsonChannel(obj) {
+        if (!ws || ws.readyState !== WebSocket.OPEN) {
+          throw new Error(
+            `WebSocket이 열려있지 않습니다 (state=${ws?.readyState})`,
+          );
+        }
+        const jsonBytes = encoder.encode(JSON.stringify(obj));
+        const frame = new Uint8Array(1 + jsonBytes.byteLength);
+        frame[0] = 0x01;
+        frame.set(jsonBytes, 1);
+        ws.send(frame);
+      }
+
+      function handleIncomingFrame(arrayBuffer) {
+        const bytes = new Uint8Array(arrayBuffer);
+        if (bytes.byteLength < 2) return;
+
+        const channelType = bytes[0];
+        const payload = bytes.subarray(1);
+
+        // 채널 0x01: 채팅 및 제어 메시지
+        if (channelType === 0x01) {
+          const pkt = JSON.parse(decoder.decode(payload));
+          if (pkt.type === "PING") return;
+
+          if (pkt.type === "HISTORY") {
+            appendLine(
+              `--- 최근 메시지 ${pkt.messages.length}건 로드됨 ---`,
+              "history",
+            );
+            for (const m of pkt.messages) renderHistoryMessage(m);
+            appendLine(`------------------------------------`, "history");
+          } else if (pkt.type === "CHAT") {
+            const nodeTag = pkt.node ? `[${pkt.node}] ` : "";
+            appendLine(
+              `[실시간] ${nodeTag}${pkt.from}: ${pkt.data} (${new Date(pkt.ts).toLocaleTimeString()})`,
+              "live",
+            );
+          } else if (pkt.type === "FILE_LINK") {
+            appendFileLinkLine(
+              "[대용량 공유]",
+              pkt.from,
+              pkt.fileName,
+              pkt.fileSize,
+              pkt.url,
+              pkt.ts,
+              "file-link",
+            );
+          }
+        }
+        // 채널 0x02: 소용량 바이너리 파일 수신
+        else if (channelType === 0x02) {
+          if (payload.byteLength < 4) return;
+          const view = new DataView(
+            payload.buffer,
+            payload.byteOffset,
+            payload.byteLength,
+          );
+          const metaLen = view.getUint32(0, false);
+          const metaBytes = payload.subarray(4, 4 + metaLen);
+          const fileBytes = payload.subarray(4 + metaLen);
+
+          const meta = JSON.parse(decoder.decode(metaBytes));
+          const blob = new Blob([fileBytes], { type: meta.mimeType });
+          const url = URL.createObjectURL(blob);
+          appendFileLinkLine(
+            "[실시간 파일]",
+            meta.from,
+            meta.fileName,
+            meta.fileSize,
+            url,
+            null,
+            "live",
+          );
         }
       }
-      appendLine(`[이전] ${m.from}: ${m.data} (${new Date(m.ts).toLocaleTimeString()})`, "history");
-    };
 
-    // 채널 0x01 (JSON) 송신 헬퍼
-    function sendJsonChannel(obj) {
-      if (!ws || ws.readyState !== WebSocket.OPEN) {
-        throw new Error(`WebSocket이 열려있지 않습니다 (state=${ws?.readyState})`);
-      }
-      const jsonBytes = encoder.encode(JSON.stringify(obj));
-      const frame = new Uint8Array(1 + jsonBytes.byteLength);
-      frame[0] = 0x01;
-      frame.set(jsonBytes, 1);
-      ws.send(frame);
-    }
+      function connectAndJoin(userId, roomId) {
+        if (isConnecting) return Promise.resolve();
+        isConnecting = true;
 
-    function handleIncomingFrame(arrayBuffer) {
-      const bytes = new Uint8Array(arrayBuffer);
-      if (bytes.byteLength < 2) return;
+        return new Promise((resolve, reject) => {
+          if (pingTimer) {
+            clearInterval(pingTimer);
+            pingTimer = null;
+          }
+          if (ws) {
+            try {
+              ws.close();
+            } catch {}
+            ws = null;
+          }
 
-      const channelType = bytes[0];
-      const payload = bytes.subarray(1);
+          const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
+          ws = new WebSocket(
+            `${proto}//${window.location.host}/ws/unified?userId=${userId}`,
+          );
+          ws.binaryType = "arraybuffer";
 
-      // 채널 0x01: 채팅 및 제어 메시지
-      if (channelType === 0x01) {
-        const pkt = JSON.parse(decoder.decode(payload));
-        if (pkt.type === "PING") return;
+          ws.onopen = () => {
+            isConnecting = false;
+            appendLine(
+              `[시스템] Nerdbank.Streams 다중 채널 연결 완료 (${userId})`,
+            );
+            sendJsonChannel({ type: "SUBSCRIBE", target: roomId, data: "" });
 
-        if (pkt.type === "HISTORY") {
-          appendLine(`--- 최근 메시지 ${pkt.messages.length}건 로드됨 ---`, "history");
-          for (const m of pkt.messages) renderHistoryMessage(m);
-          appendLine(`------------------------------------`, "history");
-        } else if (pkt.type === "CHAT") {
-          const nodeTag = pkt.node ? `[${pkt.node}] ` : "";
-          appendLine(`[실시간] ${nodeTag}${pkt.from}: ${pkt.data} (${new Date(pkt.ts).toLocaleTimeString()})`, "live");
-        } else if (pkt.type === "FILE_LINK") {
-          appendFileLinkLine("[대용량 공유]", pkt.from, pkt.fileName, pkt.fileSize, pkt.url, pkt.ts, "file-link");
-        }
-      }
-      // 채널 0x02: 소용량 바이너리 파일 수신
-      else if (channelType === 0x02) {
-        if (payload.byteLength < 4) return;
-        const view = new DataView(payload.buffer, payload.byteOffset, payload.byteLength);
-        const metaLen = view.getUint32(0, false);
-        const metaBytes = payload.subarray(4, 4 + metaLen);
-        const fileBytes = payload.subarray(4 + metaLen);
+            pingTimer = setInterval(() => {
+              if (ws && ws.readyState === WebSocket.OPEN) {
+                sendJsonChannel({ type: "PING", target: "", data: "" });
+              }
+            }, 20000);
+            resolve();
+          };
 
-        const meta = JSON.parse(decoder.decode(metaBytes));
-        const blob = new Blob([fileBytes], { type: meta.mimeType });
-        const url = URL.createObjectURL(blob);
-        appendFileLinkLine("[실시간 파일]", meta.from, meta.fileName, meta.fileSize, url, null, "live");
-      }
-    }
+          ws.onmessage = (ev) => handleIncomingFrame(ev.data);
 
-    function connectAndJoin(userId, roomId) {
-      if (isConnecting) return Promise.resolve();
-      isConnecting = true;
+          ws.onerror = (err) => {
+            isConnecting = false;
+            reject(new Error("WebSocket 연결 오류"));
+          };
 
-      return new Promise((resolve, reject) => {
-        if (pingTimer) { clearInterval(pingTimer); pingTimer = null; }
-        if (ws) { try { ws.close(); } catch {} ws = null; }
-
-        const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
-        ws = new WebSocket(`${proto}//${window.location.host}/ws/unified?userId=${userId}`);
-        ws.binaryType = "arraybuffer";
-
-        ws.onopen = () => {
-          isConnecting = false;
-          appendLine(`[시스템] Nerdbank.Streams 다중 채널 연결 완료 (${userId})`);
-          sendJsonChannel({ type: "SUBSCRIBE", target: roomId, data: "" });
-
-          pingTimer = setInterval(() => {
-            if (ws && ws.readyState === WebSocket.OPEN) {
-              sendJsonChannel({ type: "PING", target: "", data: "" });
+          ws.onclose = () => {
+            isConnecting = false;
+            if (pingTimer) {
+              clearInterval(pingTimer);
+              pingTimer = null;
             }
-          }, 20000);
-          resolve();
-        };
-
-        ws.onmessage = (ev) => handleIncomingFrame(ev.data);
-
-        ws.onerror = (err) => {
-          isConnecting = false;
-          reject(new Error("WebSocket 연결 오류"));
-        };
-
-        ws.onclose = () => {
-          isConnecting = false;
-          if (pingTimer) { clearInterval(pingTimer); pingTimer = null; }
-        };
-      });
-    }
-
-    btnConnect.onclick = async () => {
-      btnConnect.disabled = true;
-      try {
-        chatBox.innerHTML = "";
-        const roomId = roomInput.value.trim() || "room-101";
-        await connectAndJoin(currentUserId, roomId);
-        msgInput.disabled = false;
-        btnSend.disabled = false;
-        fileInput.disabled = false;
-        btnSendFile.disabled = false;
-      } catch (err) {
-        appendLine("[오류] " + err.message, "history");
-      } finally {
-        btnConnect.disabled = false;
+          };
+        });
       }
-    };
 
-    const sendMessage = async () => {
-      const text = msgInput.value.trim();
-      if (!text) return;
-      const roomId = roomInput.value.trim() || "room-101";
-
-      try {
-        sendJsonChannel({ type: "CHAT", target: roomId, data: text });
-        msgInput.value = "";
-      } catch (err) {
-        appendLine("[재연결] 세션이 만료되어 다시 연결합니다... (" + err.message + ")", "history");
+      btnConnect.onclick = async () => {
+        btnConnect.disabled = true;
         try {
+          chatBox.innerHTML = "";
+          const roomId = roomInput.value.trim() || "room-101";
           await connectAndJoin(currentUserId, roomId);
+          msgInput.disabled = false;
+          btnSend.disabled = false;
+          fileInput.disabled = false;
+          btnSendFile.disabled = false;
+        } catch (err) {
+          appendLine("[오류] " + err.message, "history");
+        } finally {
+          btnConnect.disabled = false;
+        }
+      };
+
+      const sendMessage = async () => {
+        const text = msgInput.value.trim();
+        if (!text) return;
+        const roomId = roomInput.value.trim() || "room-101";
+
+        try {
           sendJsonChannel({ type: "CHAT", target: roomId, data: text });
           msgInput.value = "";
-        } catch (retryErr) {
-          appendLine("[전송 오류] " + retryErr.message, "history");
+        } catch (err) {
+          appendLine(
+            "[재연결] 세션이 만료되어 다시 연결합니다... (" + err.message + ")",
+            "history",
+          );
+          try {
+            await connectAndJoin(currentUserId, roomId);
+            sendJsonChannel({ type: "CHAT", target: roomId, data: text });
+            msgInput.value = "";
+          } catch (retryErr) {
+            appendLine("[전송 오류] " + retryErr.message, "history");
+          }
         }
-      }
-    };
+      };
 
-    btnSendFile.onclick = async () => {
-      const file = fileInput.files[0];
-      if (!file || !ws) return;
+      btnSendFile.onclick = async () => {
+        const file = fileInput.files[0];
+        if (!file || !ws) return;
 
-      const roomId = roomInput.value.trim() || "room-101";
-      btnSendFile.disabled = true;
+        const roomId = roomInput.value.trim() || "room-101";
+        btnSendFile.disabled = true;
 
-      try {
-        if (file.size <= LARGE_FILE_THRESHOLD) {
-          const metaJson = JSON.stringify({
-            type: "FILE",
-            roomId: roomId,
-            from: currentUserId,
-            fileName: file.name,
-            fileSize: file.size,
-            mimeType: file.type || "application/octet-stream",
-          });
-          const metaBytes = encoder.encode(metaJson);
-          const fileBuffer = new Uint8Array(await file.arrayBuffer());
+        try {
+          if (file.size <= LARGE_FILE_THRESHOLD) {
+            const metaJson = JSON.stringify({
+              type: "FILE",
+              roomId: roomId,
+              from: currentUserId,
+              fileName: file.name,
+              fileSize: file.size,
+              mimeType: file.type || "application/octet-stream",
+            });
+            const metaBytes = encoder.encode(metaJson);
+            const fileBuffer = new Uint8Array(await file.arrayBuffer());
 
-          // 프레임: [0x02][4B MetaLen][MetaBytes][FileBytes]
-          const frame = new Uint8Array(1 + 4 + metaBytes.byteLength + fileBuffer.byteLength);
-          frame[0] = 0x02;
-          new DataView(frame.buffer).setUint32(1, metaBytes.byteLength, false);
-          frame.set(metaBytes, 5);
-          frame.set(fileBuffer, 5 + metaBytes.byteLength);
+            // 프레임: [0x02][4B MetaLen][MetaBytes][FileBytes]
+            const frame = new Uint8Array(
+              1 + 4 + metaBytes.byteLength + fileBuffer.byteLength,
+            );
+            frame[0] = 0x02;
+            new DataView(frame.buffer).setUint32(
+              1,
+              metaBytes.byteLength,
+              false,
+            );
+            frame.set(metaBytes, 5);
+            frame.set(fileBuffer, 5 + metaBytes.byteLength);
 
-          ws.send(frame);
-          appendLine(`[소용량 채널 전송 완료] ${file.name} (${formatSize(file.size)})`, "live");
-        } else {
-          const statusDiv = document.createElement("div");
-          statusDiv.className = "file-link";
-          statusDiv.textContent = `[대용량 업로드 중] ${file.name} (0.0% / ${formatSize(file.size)})`;
-          chatBox.appendChild(statusDiv);
-          chatBox.scrollTop = chatBox.scrollHeight;
+            ws.send(frame);
+            appendLine(
+              `[소용량 채널 전송 완료] ${file.name} (${formatSize(file.size)})`,
+              "live",
+            );
+          } else {
+            const statusDiv = document.createElement("div");
+            statusDiv.className = "file-link";
+            statusDiv.textContent = `[대용량 업로드 중] ${file.name} (0.0% / ${formatSize(file.size)})`;
+            chatBox.appendChild(statusDiv);
+            chatBox.scrollTop = chatBox.scrollHeight;
 
-          const uploadUrl = `/api/files/upload?roomId=${encodeURIComponent(roomId)}&userId=${encodeURIComponent(currentUserId)}&fileName=${encodeURIComponent(file.name)}`;
+            const uploadUrl = `/api/files/upload?roomId=${encodeURIComponent(roomId)}&userId=${encodeURIComponent(currentUserId)}&fileName=${encodeURIComponent(file.name)}`;
 
-          await new Promise((resolve, reject) => {
-            const xhr = new XMLHttpRequest();
-            xhr.open("POST", uploadUrl);
-            xhr.setRequestHeader("Content-Type", "application/octet-stream");
-            xhr.upload.onprogress = (e) => {
-              if (e.lengthComputable) {
-                const pct = ((e.loaded / e.total) * 100).toFixed(1);
-                statusDiv.textContent = `[대용량 업로드 중] ${file.name} (${pct}% / ${formatSize(file.size)})`;
-              }
-            };
-            xhr.onload = () => (xhr.status >= 200 && xhr.status < 300 ? resolve() : reject(new Error(`HTTP ${xhr.status}`)));
-            xhr.onerror = () => reject(new Error("네트워크 오류"));
-            xhr.send(file);
-          });
+            await new Promise((resolve, reject) => {
+              const xhr = new XMLHttpRequest();
+              xhr.open("POST", uploadUrl);
+              xhr.setRequestHeader("Content-Type", "application/octet-stream");
+              xhr.upload.onprogress = (e) => {
+                if (e.lengthComputable) {
+                  const pct = ((e.loaded / e.total) * 100).toFixed(1);
+                  statusDiv.textContent = `[대용량 업로드 중] ${file.name} (${pct}% / ${formatSize(file.size)})`;
+                }
+              };
+              xhr.onload = () =>
+                xhr.status >= 200 && xhr.status < 300
+                  ? resolve()
+                  : reject(new Error(`HTTP ${xhr.status}`));
+              xhr.onerror = () => reject(new Error("네트워크 오류"));
+              xhr.send(file);
+            });
 
-          statusDiv.textContent = `[대용량 업로드 완료] ${file.name} (${formatSize(file.size)})`;
+            statusDiv.textContent = `[대용량 업로드 완료] ${file.name} (${formatSize(file.size)})`;
+          }
+
+          fileInput.value = "";
+        } catch (err) {
+          appendLine("[파일 전송 오류] " + err.message, "history");
+        } finally {
+          btnSendFile.disabled = false;
         }
+      };
 
-        fileInput.value = "";
-      } catch (err) {
-        appendLine("[파일 전송 오류] " + err.message, "history");
-      } finally {
-        btnSendFile.disabled = false;
-      }
-    };
-
-    btnSend.onclick = sendMessage;
-    msgInput.onkeydown = (e) => { if (e.key === "Enter") sendMessage(); };
-  </script>
+      btnSend.onclick = sendMessage;
+      msgInput.onkeydown = (e) => {
+        if (e.key === "Enter") sendMessage();
+      };
+    </script>
   </body>
 </html>

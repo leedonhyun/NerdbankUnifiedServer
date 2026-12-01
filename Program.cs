@@ -106,7 +106,7 @@ app.UseWebSockets(new WebSocketOptions
 // =========================================================================
 app.Map("/ws/unified", async (HttpContext context, MultiplexedSessionBroker broker) =>
 {
-if (!context.WebSockets.IsWebSocketRequest)
+    if (!context.WebSockets.IsWebSocketRequest)
     {
         context.Response.StatusCode = StatusCodes.Status400BadRequest;
         return;
