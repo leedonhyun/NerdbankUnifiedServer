@@ -27,7 +27,6 @@ builder.WebHost.ConfigureKestrel(options =>
 
     options.ListenAnyIP(5001, listenOptions =>
     {
-        // QUIC/UDP 대신 표준 HTTP/1.1 및 HTTP/2 (WebSocket 지원)
         listenOptions.Protocols = HttpProtocols.Http1AndHttp2;
     });
 });
@@ -107,7 +106,7 @@ app.UseWebSockets(new WebSocketOptions
 // =========================================================================
 app.Map("/ws/unified", async (HttpContext context, MultiplexedSessionBroker broker) =>
 {
-    if (!context.WebSockets.IsWebSocketRequest)
+if (!context.WebSockets.IsWebSocketRequest)
     {
         context.Response.StatusCode = StatusCodes.Status400BadRequest;
         return;
@@ -117,14 +116,7 @@ app.Map("/ws/unified", async (HttpContext context, MultiplexedSessionBroker brok
     var clientId = context.Request.Query["userId"].ToString();
     if (string.IsNullOrEmpty(clientId)) clientId = Guid.NewGuid().ToString("N");
 
-    // WebSocket -> IDuplexPipe 변환 후 Nerdbank.Streams MultiplexingStream(V3) 구성
-    var pipe = webSocket.UsePipe();
-    await using var mxStream = await MultiplexingStream.CreateAsync(pipe, new MultiplexingStream.Options
-    {
-        ProtocolMajorVersion = 3
-    }, context.RequestAborted);
-
-    await broker.HandleSessionAsync(clientId, mxStream, context.RequestAborted);
+    await broker.HandleSessionAsync(clientId, webSocket, context.RequestAborted);
 });
 
 // =========================================================================
@@ -238,8 +230,7 @@ public sealed class MultiplexedSessionBroker
     private readonly ISessionBackplane _backplane;
     private readonly string _nodeId;
 
-    private readonly ConcurrentDictionary<string, Channel<string>> _localClients = new();
-    private readonly ConcurrentDictionary<string, MultiplexingStream> _localSessions = new();
+    private readonly ConcurrentDictionary<string, Channel<ArraySegment<byte>>> _localClients = new();
     private readonly ConcurrentDictionary<string, ConcurrentDictionary<string, byte>> _localTopics = new();
 
     private static readonly JsonSerializerOptions JsonOpts = new()
@@ -261,18 +252,24 @@ public sealed class MultiplexedSessionBroker
         _backplane.BindLocalDispatcher(HandleBackplaneEventAsync);
     }
 
-    private async Task HandleBackplaneEventAsync(BackplaneEnvelope env)
+    private Task HandleBackplaneEventAsync(BackplaneEnvelope env)
     {
         switch (env.Kind)
         {
             case BackplaneEnvelopeKind.TopicPublish:
                 if (env.PayloadJson is not null && _localTopics.TryGetValue(env.Target, out var subscribers))
                 {
+                    // 프레임 포맷: [ChannelType: 0x01(JSON)][UTF8 JSON Bytes]
+                    var jsonBytes = Encoding.UTF8.GetBytes(env.PayloadJson);
+                    var frame = new byte[1 + jsonBytes.Length];
+                    frame[0] = 0x01;
+                    jsonBytes.CopyTo(frame, 1);
+
                     foreach (var subUserId in subscribers.Keys)
                     {
                         if (_localClients.TryGetValue(subUserId, out var channel))
                         {
-                            channel.Writer.TryWrite(env.PayloadJson);
+                            channel.Writer.TryWrite(new ArraySegment<byte>(frame));
                         }
                     }
                 }
@@ -281,51 +278,43 @@ public sealed class MultiplexedSessionBroker
             case BackplaneEnvelopeKind.DirectUserSignal:
                 if (env.PayloadJson is not null && _localClients.TryGetValue(env.Target, out var targetChannel))
                 {
-                    targetChannel.Writer.TryWrite(env.PayloadJson);
+                    var jsonBytes = Encoding.UTF8.GetBytes(env.PayloadJson);
+                    var frame = new byte[1 + jsonBytes.Length];
+                    frame[0] = 0x01;
+                    jsonBytes.CopyTo(frame, 1);
+                    targetChannel.Writer.TryWrite(new ArraySegment<byte>(frame));
                 }
                 break;
 
             case BackplaneEnvelopeKind.SmallFileChunk:
                 if (env.BinaryPayload is not null && _localTopics.TryGetValue(env.Target, out var fileReceivers))
                 {
+                    // 프레임 포맷: [ChannelType: 0x02(FILE)][4B MetaLen][Meta][FileBytes]
+                    var frame = new byte[1 + env.BinaryPayload.Length];
+                    frame[0] = 0x02;
+                    env.BinaryPayload.CopyTo(frame, 1);
+
                     foreach (var memberId in fileReceivers.Keys)
                     {
-                        if (_localSessions.TryGetValue(memberId, out var targetMxStream))
+                        if (_localClients.TryGetValue(memberId, out var channel))
                         {
-                            _ = SendBinaryPacketToSessionAsync(targetMxStream, env.BinaryPayload);
+                            channel.Writer.TryWrite(new ArraySegment<byte>(frame));
                         }
                     }
                 }
                 break;
         }
+        return Task.CompletedTask;
     }
 
-    // 서버 -> 클라이언트 소용량 파일 전송용 전용 채널("file-down") 개설 및 스트리밍
-    private static async Task SendBinaryPacketToSessionAsync(MultiplexingStream mxStream, byte[] fullPacket)
+    public async Task HandleSessionAsync(string userId, WebSocket webSocket, CancellationToken ct)
     {
-        try
-        {
-            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(15));
-            var fileChannel = await mxStream.OfferChannelAsync("file-down", cts.Token);
-            await using (fileChannel)
-            {
-                await fileChannel.Output.WriteAsync(fullPacket, cts.Token);
-                await fileChannel.Output.FlushAsync(cts.Token);
-                await fileChannel.Output.CompleteAsync();
-            }
-        }
-        catch { /* 끊긴 세션 무시 */ }
-    }
-
-    public async Task HandleSessionAsync(string userId, MultiplexingStream mxStream, CancellationToken ct)
-    {
-        var outboundChannel = Channel.CreateBounded<string>(new BoundedChannelOptions(256)
+        var outboundChannel = Channel.CreateBounded<ArraySegment<byte>>(new BoundedChannelOptions(512)
         {
             FullMode = BoundedChannelFullMode.DropOldest
         });
 
         _localClients[userId] = outboundChannel;
-        _localSessions[userId] = mxStream;
         await _backplane.RegisterUserSessionAsync(userId, _nodeId, ct);
 
         Console.WriteLine($"[Nerdbank.Streams Connected] Node: {_nodeId} | User: {userId} (로컬 접속자: {_localClients.Count})");
@@ -335,60 +324,58 @@ public sealed class MultiplexedSessionBroker
 
         try
         {
-            // 1. 서버 -> 클라이언트 실시간 메시지 푸시 전용 채널("server-push") 개설
-            var serverPushTask = Task.Run(async () =>
+            // 1. 서버 -> 클라이언트 다중 채널 송신 루프
+            var sendTask = Task.Run(async () =>
             {
-                var pushChannel = await mxStream.OfferChannelAsync("server-push", token);
-                await using (pushChannel)
+                await foreach (var frame in outboundChannel.Reader.ReadAllAsync(token))
                 {
-                    await using var writer = new StreamWriter(pushChannel.Output.AsStream(), Encoding.UTF8) { AutoFlush = true };
-                    await foreach (var message in outboundChannel.Reader.ReadAllAsync(token))
+                    if (webSocket.State != WebSocketState.Open) break;
+                    await webSocket.SendAsync(frame, WebSocketMessageType.Binary, endOfMessage: true, token);
+                }
+            }, token);
+
+            // 2. 클라이언트 -> 서버 수신 루프 (Nerdbank.Streams Sequence<byte>로 메시지 조립)
+            var receiveTask = Task.Run(async () =>
+            {
+                using var msgSequence = new Sequence<byte>(ArrayPool<byte>.Shared);
+
+                while (!token.IsCancellationRequested && webSocket.State == WebSocketState.Open)
+                {
+                    var memory = msgSequence.GetMemory(8192);
+                    var result = await webSocket.ReceiveAsync(memory, token);
+
+                    if (result.MessageType == WebSocketMessageType.Close)
+                        break;
+
+                    msgSequence.Advance(result.Count);
+
+                    if (result.EndOfMessage)
                     {
-                        await writer.WriteLineAsync(message);
+                        await ProcessIncomingFrameAsync(userId, msgSequence.AsReadOnlySequence, outboundChannel, token);
+                        msgSequence.Reset();
                     }
                 }
             }, token);
 
-            // 2. 클라이언트가 요청하는 다중 채널("chat", "file-up") 수락 및 이름 기반 즉시 라우팅
-            var clientChannelAcceptTask = Task.Run(async () =>
-            {
-                while (!token.IsCancellationRequested)
-                {
-                    var channel = await mxStream.AcceptChannelAsync(token);
-
-                    if (channel.Name == "chat")
-                    {
-                        _ = ProcessChatChannelAsync(userId, channel, token);
-                    }
-                    else if (channel.Name == "file-up")
-                    {
-                        _ = RelayIncomingFileChannelAsync(userId, channel, token);
-                    }
-                    else
-                    {
-                        channel.Dispose();
-                    }
-                }
-            }, token);
-
-            // 3. 애플리케이션 레벨 하트비트
+            // 3. 하트비트 루프
             var heartbeatTask = Task.Run(async () =>
             {
                 using var timer = new PeriodicTimer(TimeSpan.FromSeconds(20));
+                var pingFrame = new ArraySegment<byte>(new byte[] { 0x01 }.Concat(Encoding.UTF8.GetBytes("{\"type\":\"PING\"}")).ToArray());
                 while (await timer.WaitForNextTickAsync(token))
                 {
-                    outboundChannel.Writer.TryWrite("{"type":"PING"}");
+                    outboundChannel.Writer.TryWrite(pingFrame);
                 }
             }, token);
 
-            await Task.WhenAny(serverPushTask, clientChannelAcceptTask, heartbeatTask, mxStream.Completion);
+            await Task.WhenAny(sendTask, receiveTask, heartbeatTask);
         }
         catch (OperationCanceledException) { }
+        catch (WebSocketException) { }
         finally
         {
             linkedCts.Cancel();
             _localClients.TryRemove(userId, out _);
-            _localSessions.TryRemove(userId, out _);
             await _backplane.UnregisterUserSessionAsync(userId, _nodeId, CancellationToken.None);
 
             foreach (var kvp in _localTopics)
@@ -399,184 +386,125 @@ public sealed class MultiplexedSessionBroker
                 }
             }
 
+            if (webSocket.State is WebSocketState.Open or WebSocketState.CloseReceived)
+            {
+                try { await webSocket.CloseAsync(WebSocketCloseStatus.NormalClosure, "Closed", CancellationToken.None); } catch { }
+            }
+
             Console.WriteLine($"[Nerdbank.Streams Disconnected] Node: {_nodeId} | User: {userId}");
         }
     }
 
-    private async Task ProcessChatChannelAsync(string userId, MultiplexingStream.Channel channel, CancellationToken ct)
+    private async Task ProcessIncomingFrameAsync(
+        string userId,
+        ReadOnlySequence<byte> frame,
+        Channel<ArraySegment<byte>> outboundChannel,
+        CancellationToken ct)
     {
-        await using (channel)
+        if (frame.IsEmpty) return;
+
+        byte channelType = frame.FirstSpan[0];
+        var payload = frame.Slice(1);
+
+        // 채널 0x01: 제어 및 채팅 JSON 채널
+        if (channelType == 0x01)
         {
-            var reader = channel.Input;
-            await using var writer = new StreamWriter(channel.Output.AsStream(), Encoding.UTF8) { AutoFlush = true };
+            var jsonStr = Encoding.UTF8.GetString(payload);
+            var msg = JsonSerializer.Deserialize<ControlEnvelope>(jsonStr, JsonOpts);
+            if (msg is null) return;
 
-            while (!ct.IsCancellationRequested)
+            switch (msg.Type?.ToUpperInvariant())
             {
-                ReadResult result = await reader.ReadAsync(ct);
-                ReadOnlySequence<byte> buffer = result.Buffer;
+                case "PING":
+                    break;
 
-                while (TryReadLine(ref buffer, out string? line))
-                {
-                    if (string.IsNullOrWhiteSpace(line)) continue;
-
-                    var msg = JsonSerializer.Deserialize<ControlEnvelope>(line, JsonOpts);
-                    if (msg is null) continue;
-
-                    switch (msg.Type?.ToUpperInvariant())
+                case "SUBSCRIBE":
                     {
-                        case "PING":
-                            break;
+                        var subs = _localTopics.GetOrAdd(msg.Target, _ => new ConcurrentDictionary<string, byte>());
+                        subs[userId] = 1;
+                        await _backplane.AddRoomMemberAsync(msg.Target, userId, ct);
 
-                        case "SUBSCRIBE":
+                        try
+                        {
+                            var recentMessages = await _chatRepository.GetRecentMessagesAsync(msg.Target, limit: 50, ct);
+                            var historyPacket = JsonSerializer.Serialize(new
                             {
-                                var subs = _localTopics.GetOrAdd(msg.Target, _ => new ConcurrentDictionary<string, byte>());
-                                subs[userId] = 1;
-                                await _backplane.AddRoomMemberAsync(msg.Target, userId, ct);
-
-                                var recentMessages = await _chatRepository.GetRecentMessagesAsync(msg.Target, limit: 50, ct);
-                                var historyPacket = JsonSerializer.Serialize(new
+                                type = "HISTORY",
+                                room = msg.Target,
+                                messages = recentMessages.Select(m => new
                                 {
-                                    type = "HISTORY",
-                                    room = msg.Target,
-                                    messages = recentMessages.Select(m => new
-                                    {
-                                        id = m.Id,
-                                        from = m.SenderId,
-                                        data = m.Message,
-                                        ts = m.CreatedAt
-                                    })
-                                });
+                                    id = m.Id,
+                                    from = m.SenderId,
+                                    data = m.Message,
+                                    ts = m.CreatedAt
+                                })
+                            });
 
-                                await writer.WriteLineAsync(historyPacket);
-                                break;
-                            }
-
-                        case "CHAT":
-                            {
-                                var now = DateTimeOffset.UtcNow;
-                                var chatJson = JsonSerializer.Serialize(new
-                                {
-                                    type = "CHAT",
-                                    room = msg.Target,
-                                    from = userId,
-                                    node = _nodeId,
-                                    data = msg.Data,
-                                    ts = now
-                                });
-
-                                await PublishToTopicAsync(msg.Target, chatJson, ct);
-
-                                await _batchWriter.EnqueueAsync(
-                                    new ChatMessageRecord(0, msg.Target, userId, msg.Data, now),
-                                    ct);
-                                break;
-                            }
-
-                        case "WEBRTC_SIGNAL":
-                            {
-                                var signalJson = JsonSerializer.Serialize(new
-                                {
-                                    type = "WEBRTC_SIGNAL",
-                                    from = userId,
-                                    data = msg.Data
-                                });
-                                await _backplane.SendToUserAsync(msg.Target, signalJson, ct);
-                                break;
-                            }
+                            var hBytes = Encoding.UTF8.GetBytes(historyPacket);
+                            var outFrame = new byte[1 + hBytes.Length];
+                            outFrame[0] = 0x01;
+                            hBytes.CopyTo(outFrame, 1);
+                            outboundChannel.Writer.TryWrite(new ArraySegment<byte>(outFrame));
+                        }
+                        catch (Exception ex)
+                        {
+                            Console.WriteLine($"[경고] DB 이력 조회 건너뜀: {ex.Message}");
+                        }
+                        break;
                     }
-                }
 
-                reader.AdvanceTo(buffer.Start, buffer.End);
-                if (result.IsCompleted) break;
+                case "CHAT":
+                    {
+                        var now = DateTimeOffset.UtcNow;
+                        var chatJson = JsonSerializer.Serialize(new
+                        {
+                            type = "CHAT",
+                            room = msg.Target,
+                            from = userId,
+                            node = _nodeId,
+                            data = msg.Data,
+                            ts = now
+                        });
+
+                        await PublishToTopicAsync(msg.Target, chatJson, ct);
+                        await _batchWriter.EnqueueAsync(new ChatMessageRecord(0, msg.Target, userId, msg.Data, now), ct);
+                        break;
+                    }
+
+                case "WEBRTC_SIGNAL":
+                    {
+                        var signalJson = JsonSerializer.Serialize(new
+                        {
+                            type = "WEBRTC_SIGNAL",
+                            from = userId,
+                            data = msg.Data
+                        });
+                        await _backplane.SendToUserAsync(msg.Target, signalJson, ct);
+                        break;
+                    }
             }
         }
-    }
-
-    private static bool TryReadLine(ref ReadOnlySequence<byte> buffer, out string? line)
-    {
-        SequencePosition? position = buffer.PositionOf((byte)'\n');
-        if (position is null)
+        // 채널 0x02: 소용량 파일 바이너리 채널 ([4B MetaLen][MetaJson][Binary])
+        else if (channelType == 0x02)
         {
-            line = null;
-            return false;
-        }
+            if (payload.Length < 4) return;
 
-        line = Encoding.UTF8.GetString(buffer.Slice(0, position.Value)).TrimEnd('\r');
-        buffer = buffer.Slice(buffer.GetPosition(1, position.Value));
-        return true;
+            Span<byte> lenSpan = stackalloc byte[4];
+            payload.Slice(0, 4).CopyTo(lenSpan);
+            int metaLen = BinaryPrimitives.ReadInt32BigEndian(lenSpan);
+            if (metaLen <= 0 || metaLen > 16_384 || payload.Length < 4 + metaLen) return;
+
+            var metaJson = Encoding.UTF8.GetString(payload.Slice(4, metaLen));
+            var meta = JsonSerializer.Deserialize<FileMetaEnvelope>(metaJson, JsonOpts);
+            if (meta is null || string.IsNullOrEmpty(meta.RoomId)) return;
+
+            await _backplane.RelaySmallFilePacketAsync(meta.RoomId, payload.ToArray(), ct);
+            Console.WriteLine($"[소용량 파일 채널 릴레이] Node: {_nodeId}, Room: {meta.RoomId}, File: {meta.FileName}");
+        }
     }
 
     public Task PublishToTopicAsync(string topic, string rawJson, CancellationToken ct = default)
         => _backplane.PublishToTopicAsync(topic, rawJson, ct);
-
-    private static async Task<byte[]?> ReadExactBytesAsync(PipeReader reader, int length, CancellationToken token)
-    {
-        var resultBuffer = new byte[length];
-        int offset = 0;
-
-        while (offset < length)
-        {
-            ReadResult result = await reader.ReadAsync(token);
-            ReadOnlySequence<byte> buffer = result.Buffer;
-
-            if (buffer.IsEmpty && result.IsCompleted)
-                return null;
-
-            int toCopy = (int)Math.Min(buffer.Length, length - offset);
-            buffer.Slice(0, toCopy).CopyTo(resultBuffer.AsSpan(offset, toCopy));
-            offset += toCopy;
-
-            reader.AdvanceTo(buffer.GetPosition(toCopy));
-        }
-
-        return resultBuffer;
-    }
-
-    // Nerdbank.Streams Sequence<byte>를 활용한 LOH(Large Object Heap) 회피형 파일 릴레이
-    private async Task RelayIncomingFileChannelAsync(string senderId, MultiplexingStream.Channel inboundChannel, CancellationToken token)
-    {
-        await using (inboundChannel)
-        {
-            var reader = inboundChannel.Input;
-
-            var lenBuf = await ReadExactBytesAsync(reader, 4, token);
-            if (lenBuf is null) return;
-
-            int metaLen = BinaryPrimitives.ReadInt32BigEndian(lenBuf);
-            if (metaLen <= 0 || metaLen > 16_384) return;
-
-            var metaBuf = await ReadExactBytesAsync(reader, metaLen, token);
-            if (metaBuf is null) return;
-
-            var meta = JsonSerializer.Deserialize<FileMetaEnvelope>(metaBuf, JsonOpts);
-            if (meta is null || string.IsNullOrEmpty(meta.RoomId)) return;
-
-            // ArrayPool 기반 Sequence<byte>로 버퍼 재사용 (MemoryStream LOH 할당 방지)
-            using var seq = new Sequence<byte>(ArrayPool<byte>.Shared);
-            seq.Write(lenBuf);
-            seq.Write(metaBuf);
-
-            while (true)
-            {
-                ReadResult readResult = await reader.ReadAsync(token);
-                ReadOnlySequence<byte> buffer = readResult.Buffer;
-
-                if (!buffer.IsEmpty)
-                {
-                    foreach (ReadOnlyMemory<byte> segment in buffer)
-                    {
-                        seq.Write(segment.Span);
-                    }
-                }
-
-                reader.AdvanceTo(buffer.End);
-                if (readResult.IsCompleted) break;
-            }
-
-            await _backplane.RelaySmallFilePacketAsync(meta.RoomId, seq.AsReadOnlySequence.ToArray(), token);
-            Console.WriteLine($"[소용량 Nerdbank 채널 릴레이] Node: {_nodeId}, Room: {meta.RoomId}, File: {meta.FileName}");
-        }
-    }
 }
 
 public record ControlEnvelope(string Type, string Target, string Data);
